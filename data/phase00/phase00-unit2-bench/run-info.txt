@@ -1,0 +1,26 @@
+runsc version:
+runsc version release-20261130.0
+spec: 1.2.1
+runsc root: /var/lib/sandboxlab
+bundle: /home/parth/sandboxlab/bundle-a
+warm-up: 1 cycle, excluded from statistics
+cache state: warm page cache; first cycle discarded
+measured cycles: 100
+readiness: first successful runsc exec /bin/true
+readiness timeout: 5000000 us
+stop wait timeout: 5s
+percentiles: nearest-rank
+timestamps: Bash EPOCHREALTIME in epoch microseconds
+runsc list invocation floor: 3737 us
+runsc state missing-ID invocation floor: 5328 us
+CLI floors are diagnostic only; neither is automatically subtracted.
+state convergence polling: max 15 attempts, 10 ms between attempts
+poll elapsed time includes runsc process startup and lookup
+Cgroup snapshot path: /sys/fs/cgroup
+Cgroup snapshot method: top-level cycle-* directories before warm-up and after measured cycles
+Cgroup leak check: remaining cycle-* directories are reported
+Cgroup interpretation: OCI linux.resources configured: false
+Cgroup limitation: checks persistent benchmark-ID directories only
+
+Runtime-root baseline, excluding persistent null-netns:
+(empty)

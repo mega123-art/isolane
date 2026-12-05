@@ -1,1 +1,4 @@
 /target
+
+# benchmark logs are reproducible artifacts; the CSV is the evidence
+data/**/logs/
