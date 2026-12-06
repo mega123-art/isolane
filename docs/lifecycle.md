@@ -4,6 +4,8 @@
 
 This document records the observed lifecycle behavior of the OCI sandbox runtime using gVisor `runsc`.
 
+The **domain** lifecycle — the states Isolane records, including `Pending`, `Failed` and `Lost` — is separate and lives in `docs/sandbox-state-machine.md`.
+
 The lifecycle distinguishes successful transitions from operations refused by the runtime. It also records timing and cleanup behavior relevant to the Phase 1 daemon design.
 
 ## 2. Lifecycle diagram
