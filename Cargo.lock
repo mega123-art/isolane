@@ -3,5 +3,47 @@
 version = 4
 
 [[package]]
-name = "isolane"
+name = "backend-conformance"
 version = "0.1.0"
+dependencies = [
+ "isolane-core",
+]
+
+[[package]]
+name = "backend-gvisor"
+version = "0.1.0"
+dependencies = [
+ "backend-conformance",
+ "isolane-core",
+]
+
+[[package]]
+name = "bench"
+version = "0.1.0"
+dependencies = [
+ "isolane-proto",
+]
+
+[[package]]
+name = "isolane-core"
+version = "0.1.0"
+
+[[package]]
+name = "isolane-proto"
+version = "0.1.0"
+
+[[package]]
+name = "isolanectl"
+version = "0.1.0"
+dependencies = [
+ "isolane-proto",
+]
+
+[[package]]
+name = "isolaned"
+version = "0.1.0"
+dependencies = [
+ "backend-gvisor",
+ "isolane-core",
+ "isolane-proto",
+]

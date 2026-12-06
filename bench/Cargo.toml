@@ -1,0 +1,8 @@
+[package]
+name = "bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+isolane-proto = { path = "../crates/isolane-proto" }

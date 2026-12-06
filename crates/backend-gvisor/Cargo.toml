@@ -1,0 +1,11 @@
+[package]
+name = "backend-gvisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+isolane-core = { path = "../isolane-core" }
+
+[dev-dependencies]
+backend-conformance = { path = "../backend-conformance" }

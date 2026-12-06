@@ -1,0 +1,10 @@
+[package]
+name = "isolaned"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+isolane-proto = { path = "../isolane-proto" }
+isolane-core = { path = "../isolane-core" }
+backend-gvisor = { path = "../backend-gvisor" }
