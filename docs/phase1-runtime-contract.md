@@ -35,23 +35,29 @@ The rootfs builder must preserve symlinks. The Phase 0/1 builder pipeline
 (`~/isolane/bundle/rootfs` and `~/sandboxlab/bundle-a/rootfs`) contain the
 symlink. Do not resolve or copy the BusyBox multicall binary over `/bin/sleep`.
 
-### Verified behaviour (2026-12-07)
+### Verified on the HP (08 Dec 2026)
 
-Measured on the HP inside a real gVisor sandbox
-(`docker run --runtime=runsc`, actual Phase 1 rootfs bind-mounted read-only,
-`chroot` into it, `timeout 2 /bin/sleep <arg>`):
+Reproduced by this session over SSH with
+`scripts/verify-rootfs-init.sh ~/isolane/bundle/rootfs`, inside a real gVisor
+sandbox (`docker run --runtime=runsc`, the Phase 1 rootfs bind-mounted
+read-only, `chroot`, `timeout 2 /bin/sleep <arg>`):
 
 | Rootfs | BusyBox | Argument | Result | Elapsed |
 |---|---|---|---|---|
-| `~/isolane/bundle/rootfs` | v1.37.0 | `infinity` | ran until timeout, rc 143 | 2391 ms |
-| same | same | `2147483647` | ran until timeout, rc 143 | 2364 ms |
-| same | same | `nonsense` (control) | rc 1, `sleep: invalid number` | 374 ms |
+| `~/isolane/bundle/rootfs` | v1.37.0 | `infinity` | ran until timeout, rc 143 | 2349 ms |
+| same | same | `nonsense` (control) | rc 1, failed fast | script gate passed |
 
-`infinity` is supported, so Phase 1 uses it. The control case proves that the
-"did it sleep" signal is the elapsed time, not just a non-zero exit code.
+The script prints the symlink and BusyBox version, runs the control first, and
+only then tries `infinity`. A pass requires the control to fail fast, so the
+elapsed time is meaningful.
 
-Reproduce with `scripts/verify-rootfs-init.sh [rootfs]` on the Linux host. The
-script checks the symlink and runs the same in-gVisor probe.
+Conditions: HP Pavilion 15-eg3xxx, Ubuntu 26.04.1, kernel 7.0.0-43-generic,
+`runsc release-20261130.0`. The rootfs is a `python:3.12-alpine` export; its
+`/bin/sleep` is a symlink to BusyBox.
+
+Phase 1 uses `infinity` on this rootfs. The fallback
+`["/bin/sleep", "2147483647"]` is kept for a rootfs whose BusyBox rejects
+`infinity`. The choice is per rootfs, never per request.
 
 ## 2. Client exec environment
 

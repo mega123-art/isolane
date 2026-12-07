@@ -161,8 +161,12 @@ truncation alone never kills the child.
 `expected_size`. If `expected_size` exceeds the transfer limit, the request is
 rejected before the first byte. If absent, the limit is still enforced while
 streaming. Chunks are non-empty and at most 64 KiB. `PutFileResponse` reports
-`bytes_written`. `PutFileSequencer` enforces start-first/exactly-once and
-`finish()` rejects a stream that ended before the start frame.
+`bytes_written`. `PutFileSequencer` enforces start-first/exactly-once, counts
+every chunk against the 1 GiB limit, and rejects an over-limit chunk even when
+`expected_size` is absent. If `expected_size` is present, the final byte count
+must match it; a short or long stream is rejected and never published.
+`finish()` rejects a stream that ended before the start frame or with a size
+mismatch.
 
 `GetFileRequest` uses a `SandboxRef` and sandbox-relative path. The first
 response frame is `GetFileMetadata` with `size_bytes`; chunks follow, non-empty
@@ -237,8 +241,12 @@ The Phase 1 capability pass runs before classification and rejects:
 
 ## 12. Limits and compatibility
 
-- Maximum Protobuf message: 4 MiB.
-- Exec/file chunks: 64 KiB; empty chunks rejected.
+- Maximum Protobuf message: 4 MiB. `validate_message_size` is a conversion
+  helper; Unit 8 must configure the tonic server's maximum decoding size and
+  prove that a 5 MiB message fails before the handler. The schema alone does not
+  enforce it.
+- Exec/file chunks: 64 KiB; empty chunks rejected. The PutFile sequencer counts
+  the total against 1 GiB, not just the declared `expected_size`.
 - Exec output cap: 4 MiB shared between stdout and stderr; overflow truncates.
 - File transfer maximum: 1 GiB in Phase 1.
 - Exec environment maximum: 64 KiB.

@@ -3,11 +3,11 @@
 //! The init program is a fixed argv list, never a shell command string. The OCI
 //! config therefore contains exactly these arguments and no shell.
 //!
-//! `/bin/sleep infinity` was verified against the Phase 1 rootfs
-//! (`python:3.12-alpine` export, BusyBox v1.37.0) inside gVisor on 2026-12-07.
-//! The fallback form `2147483647` was verified in the same rootfs and is kept
-//! for a rootfs whose BusyBox rejects `infinity`. See
-//! `docs/phase1-runtime-contract.md`.
+//! `/bin/sleep infinity` was verified against the Phase 1 rootfs on the HP on
+//! 2026-12-08 with `scripts/verify-rootfs-init.sh` (BusyBox v1.37.0, gVisor
+//! `runsc release-20261130.0`, rc 143 after 2349 ms with the control gate
+//! passing). The fallback `2147483647` is kept for a rootfs whose BusyBox
+//! rejects `infinity`. See `docs/phase1-runtime-contract.md`.
 
 /// The init executable inside the rootfs.
 pub const INIT_PROGRAM: &str = "/bin/sleep";

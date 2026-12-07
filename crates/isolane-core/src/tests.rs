@@ -230,14 +230,17 @@ fn all_causes() -> Vec<TransitionCause> {
 }
 
 // --------------------------------------------------
-// Independent oracle for the transition relation
+// Hand-written regression table for the transition relation
 // --------------------------------------------------
 
-/// The legal relation, written by hand from
+/// The legal relation, copied by hand from
 /// `docs/sandbox-state-machine.md`.
 ///
-/// This must never call `can_transition` or `transition_allowed`.
-fn expected_legal_triples() -> Vec<(SandboxState, SandboxState, TransitionCause)> {
+/// This is a regression guard, not an independent oracle: the same author wrote
+/// the table and the specification, so it detects drift between the two, not a
+/// wrong specification. It must never call `can_transition` or
+/// `transition_allowed`.
+fn hand_written_legal_triples() -> Vec<(SandboxState, SandboxState, TransitionCause)> {
     use ReconcileCause as R;
     use SandboxState as S;
     use TransitionCause as C;
@@ -305,8 +308,8 @@ fn expected_legal_triples() -> Vec<(SandboxState, SandboxState, TransitionCause)
 // --------------------------------------------------
 
 #[test]
-fn transition_relation_matches_independent_oracle() {
-    let expected = expected_legal_triples();
+fn transition_relation_matches_hand_written_table() {
+    let expected = hand_written_legal_triples();
 
     let mut legal: HashSet<(SandboxState, SandboxState, TransitionCause)> = HashSet::new();
 

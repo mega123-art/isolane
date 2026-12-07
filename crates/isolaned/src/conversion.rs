@@ -15,6 +15,11 @@
 //! error, a first lifecycle event may carry `previous_state = UNSPECIFIED`, and
 //! a non-empty idempotency key is returned as `UNIMPLEMENTED` rather than
 //! ignored.
+//!
+//! Some public helpers are contracts for later units, not wired runtime paths
+//! yet: event rendering (`init_exit_to_wire`), usage windows, the typed watch
+//! detail, the message-size helper, and the request/response sequencers. They
+//! have unit tests; Units 7–9 connect them to the transport and daemon.
 
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -24,8 +29,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use isolane_core::{
     ArtifactDigest, CpuMillicores, DiskBytes, Hostname, InitExit, InitExitError,
     MAX_INIT_EXIT_CODE, MAX_INIT_SIGNAL, MIN_INIT_SIGNAL, MemoryBytes, ResourceLimits, Sandbox,
-    SandboxError, SandboxId, SandboxRef, SandboxState, SecurityContext, TrustLevel, TrustPolicy,
-    ValidationError, WorkloadArtifact, WorkloadNeed, WorkloadSpec, WorkloadSpecParams,
+    SandboxError, SandboxId, SandboxRef, SandboxState, SecurityContext, TimingField, TrustLevel,
+    TrustPolicy, ValidationError, WorkloadArtifact, WorkloadNeed, WorkloadSpec, WorkloadSpecParams,
     WorkloadTiming,
 };
 use isolane_proto as pb;
@@ -66,6 +71,10 @@ pub const MAX_LIST_PAGE_SIZE: u32 = 100;
 
 /// Maximum seconds representable by `google.protobuf.Duration`.
 pub const MAX_PROTO_DURATION_SECONDS: u64 = 315_576_000_000;
+
+/// Maximum seconds representable by `google.protobuf.Timestamp`
+/// (9999-12-31T23:59:59Z).
+pub const MAX_PROTO_TIMESTAMP_SECONDS: i64 = 253_402_300_799;
 
 // --------------------------------------------------
 // Errors
@@ -148,6 +157,16 @@ pub enum ConversionError {
         declared: u64,
         max: u64,
     },
+    FileTooLarge {
+        len: u64,
+        max: u64,
+    },
+    FileSizeMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    DataAfterCompletion,
+    MissingCompletion(&'static str),
     ListPageSizeTooLarge {
         value: u32,
         max: u32,
@@ -191,8 +210,11 @@ impl ConversionError {
             Self::EnvTooLarge { .. } => Some("exec.start.env"),
             Self::InvalidCwd(_) => Some("exec.start.working_directory"),
             Self::ExpectedSizeTooLarge { .. } => Some("put_file.start.expected_size"),
+            Self::FileTooLarge { .. } | Self::FileSizeMismatch { .. } => Some("put_file"),
             Self::ListPageSizeTooLarge { .. } => Some("list.page_size"),
             Self::DataAfterHalfClose => Some("exec.stdin_chunk"),
+            Self::DataAfterCompletion => Some("exec.response"),
+            Self::MissingCompletion(field) => Some(field),
         }
     }
 }
@@ -288,6 +310,19 @@ impl fmt::Display for ConversionError {
                 f,
                 "put_file.start.expected_size is {declared} bytes; the maximum is {max}"
             ),
+            Self::FileTooLarge { len, max } => {
+                write!(f, "put_file stream is {len} bytes; the maximum is {max}")
+            }
+            Self::FileSizeMismatch { expected, actual } => write!(
+                f,
+                "put_file expected {expected} bytes but received {actual}"
+            ),
+            Self::DataAfterCompletion => {
+                f.write_str("no response frames are allowed after ExecCompleted")
+            }
+            Self::MissingCompletion(frame) => {
+                write!(f, "{frame} stream ended without a completion frame")
+            }
             Self::ListPageSizeTooLarge { value, max } => {
                 write!(f, "list.page_size is {value}; the maximum is {max}")
             }
@@ -644,9 +679,18 @@ pub fn convert_workload_spec(
         needs_gpu: value.needs_gpu,
     })
     .map_err(|source| ConversionError::InvalidDomain {
-        field: "spec",
+        field: workload_spec_error_field(&source),
         source,
     })
+}
+
+/// Name the failing field instead of collapsing every spec error to `spec`.
+fn workload_spec_error_field(source: &ValidationError) -> &'static str {
+    match source {
+        ValidationError::ZeroDuration(TimingField::Ttl) => "spec.ttl",
+        ValidationError::ZeroDuration(TimingField::IdleSleepAfter) => "spec.idle_sleep_after",
+        _ => "spec",
+    }
 }
 
 fn convert_resource_limits(value: &pb::ResourceLimits) -> Result<ResourceLimits, ConversionError> {
@@ -808,6 +852,7 @@ fn trust_to_wire(trust: TrustLevel) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn need_to_wire(need: WorkloadNeed) -> i32 {
     match need {
         WorkloadNeed::Docker => pb::WorkloadNeed::Docker as i32,
@@ -830,14 +875,6 @@ pub fn convert_sandbox_ref(value: &pb::SandboxRef) -> Result<SandboxRef, Convers
     })?;
 
     SandboxRef::new(id, value.generation).map_err(ConversionError::InvalidSandboxRef)
-}
-
-/// Render a domain reference for the wire.
-pub fn sandbox_ref_to_wire(value: &SandboxRef) -> pb::SandboxRef {
-    pb::SandboxRef {
-        sandbox_id: value.id().as_str().to_owned(),
-        generation: value.generation(),
-    }
 }
 
 /// A validated read-only view of a sandbox response.
@@ -905,6 +942,11 @@ pub fn effective_trust_from_wire(raw: i32) -> Result<TrustLevel, PolicyError> {
 /// Build a response from the aggregate. The server-computed effective trust is
 /// always populated. `created_at` is optional in Phase 1 and is absent until
 /// the daemon records a timestamp.
+///
+/// Phase 1 assumptions are deliberate: gVisor is the only backend, pinning is
+/// operator-only and disabled, and no creation timestamp exists yet. When the
+/// aggregate or store carries those facts, this builder must read them instead
+/// of keeping the constants.
 pub fn sandbox_response(sandbox: &Sandbox) -> pb::SandboxResponse {
     pb::SandboxResponse {
         sandbox_id: sandbox.id().as_str().to_owned(),
@@ -940,48 +982,6 @@ pub fn validate_list_request(request: &pb::ListRequest) -> Result<(), Conversion
         });
     }
     Ok(())
-}
-
-/// Render a domain spec for the wire.
-pub fn workload_spec_to_wire(spec: &WorkloadSpec) -> pb::WorkloadSpec {
-    let artifact = match spec.artifact() {
-        WorkloadArtifact::OciImage { digest } => pb::workload_spec::Artifact::Image(pb::OciImage {
-            digest: digest.as_str().to_owned(),
-        }),
-        WorkloadArtifact::WasmModule { digest } => {
-            pb::workload_spec::Artifact::WasmModule(pb::WasmModule {
-                digest: digest.as_str().to_owned(),
-            })
-        }
-    };
-
-    let limits = spec.limits();
-    let resources = pb::ResourceLimits {
-        cpu_millicores: Some(limits.cpu().get()),
-        memory_bytes: Some(limits.memory().get()),
-        disk_bytes: limits.disk().map(|disk| disk.get()),
-    };
-
-    pb::WorkloadSpec {
-        resources: Some(resources),
-        artifact: Some(artifact),
-        declared_trust: Some(trust_to_wire(spec.security().declared_trust())),
-        needs: spec.needs().iter().copied().map(need_to_wire).collect(),
-        needs_gpu: spec.needs_gpu(),
-        hostname: spec.hostname().map(|hostname| hostname.as_str().to_owned()),
-        ttl: duration_to_wire(spec.ttl()),
-        idle_sleep_after: duration_to_wire(spec.idle_sleep_after()),
-    }
-}
-
-fn duration_to_wire(value: Option<Duration>) -> Option<pb::prost_types::Duration> {
-    value.map(|duration| pb::prost_types::Duration {
-        // `convert_duration` rejects values outside the Protobuf Duration
-        // range, so this conversion cannot wrap for a value that came from the
-        // wire. Policy-supplied values are expected to obey the same bound.
-        seconds: duration.as_secs() as i64,
-        nanos: duration.subsec_nanos() as i32,
-    })
 }
 
 // --------------------------------------------------
@@ -1073,7 +1073,10 @@ fn convert_timestamp(
 ) -> Result<SystemTime, ConversionError> {
     let value = value.ok_or(ConversionError::MissingField(field))?;
 
-    if value.seconds < 0 || !(0..1_000_000_000).contains(&value.nanos) {
+    if value.seconds < 0
+        || value.seconds > MAX_PROTO_TIMESTAMP_SECONDS
+        || !(0..1_000_000_000).contains(&value.nanos)
+    {
         return Err(ConversionError::InvalidTimestamp(field));
     }
 
@@ -1259,6 +1262,90 @@ pub fn convert_exec_completion(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecResponsePhase {
+    AwaitStarted,
+    Streaming,
+    Completed,
+}
+
+/// Enforces Exec response ordering: exactly one `started`, output, then exactly
+/// one `completed`, with nothing after completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResponseSequencer {
+    phase: ExecResponsePhase,
+}
+
+impl ExecResponseSequencer {
+    pub const fn new() -> Self {
+        Self {
+            phase: ExecResponsePhase::AwaitStarted,
+        }
+    }
+
+    pub fn accept(
+        &mut self,
+        response: pb::ExecResponse,
+    ) -> Result<ExecResponseFrame, ConversionError> {
+        let frame = frame_exec_response(response)?;
+
+        match (self.phase, &frame) {
+            (ExecResponsePhase::AwaitStarted, ExecResponseFrame::Started(_)) => {
+                self.phase = ExecResponsePhase::Streaming;
+                Ok(frame)
+            }
+            (
+                ExecResponsePhase::AwaitStarted,
+                ExecResponseFrame::Stdout(_)
+                | ExecResponseFrame::Stderr(_)
+                | ExecResponseFrame::Completed(_),
+            ) => Err(ConversionError::FrameOrder("exec.started must be first")),
+            (ExecResponsePhase::Streaming, ExecResponseFrame::Started(_)) => {
+                Err(ConversionError::DuplicateStart("exec response"))
+            }
+            (
+                ExecResponsePhase::Streaming,
+                ExecResponseFrame::Stdout(_) | ExecResponseFrame::Stderr(_),
+            ) => Ok(frame),
+            (ExecResponsePhase::Streaming, ExecResponseFrame::Completed(_)) => {
+                self.phase = ExecResponsePhase::Completed;
+                Ok(frame)
+            }
+            (ExecResponsePhase::Completed, _) => Err(ConversionError::DataAfterCompletion),
+        }
+    }
+
+    /// Whether the `started` frame has been accepted.
+    pub const fn started(&self) -> bool {
+        !matches!(self.phase, ExecResponsePhase::AwaitStarted)
+    }
+
+    /// Whether the completion frame has been accepted.
+    pub const fn completed(&self) -> bool {
+        matches!(self.phase, ExecResponsePhase::Completed)
+    }
+
+    /// Call when the response stream ends. A clean stream ends after exactly one
+    /// completion frame.
+    pub fn finish(&self) -> Result<(), ConversionError> {
+        match self.phase {
+            ExecResponsePhase::AwaitStarted => {
+                Err(ConversionError::MissingFrameStart("exec response"))
+            }
+            ExecResponsePhase::Streaming => {
+                Err(ConversionError::MissingCompletion("exec response"))
+            }
+            ExecResponsePhase::Completed => Ok(()),
+        }
+    }
+}
+
+impl Default for ExecResponseSequencer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One validated PutFile request frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PutFileFrame {
@@ -1396,16 +1483,24 @@ enum PutFilePhase {
     Streaming,
 }
 
-/// Enforces PutFile ordering: exactly one start, then chunks.
+/// Enforces PutFile ordering and the total transfer limit.
+///
+/// `expected_size` is an early declaration, not a substitute for counting: the
+/// sequencer charges every chunk against [`MAX_FILE_BYTES`] and against the
+/// declared size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PutFileSequencer {
     phase: PutFilePhase,
+    bytes: u64,
+    expected_size: Option<u64>,
 }
 
 impl PutFileSequencer {
     pub const fn new() -> Self {
         Self {
             phase: PutFilePhase::AwaitStart,
+            bytes: 0,
+            expected_size: None,
         }
     }
 
@@ -1413,8 +1508,10 @@ impl PutFileSequencer {
         let frame = frame_put_file(request)?;
 
         match (self.phase, &frame) {
-            (PutFilePhase::AwaitStart, PutFileFrame::Start(_)) => {
+            (PutFilePhase::AwaitStart, PutFileFrame::Start(start)) => {
                 self.phase = PutFilePhase::Streaming;
+                self.bytes = 0;
+                self.expected_size = start.expected_size;
                 Ok(frame)
             }
             (PutFilePhase::AwaitStart, PutFileFrame::Chunk(_)) => {
@@ -1423,7 +1520,10 @@ impl PutFileSequencer {
             (PutFilePhase::Streaming, PutFileFrame::Start(_)) => {
                 Err(ConversionError::DuplicateStart("put_file"))
             }
-            (PutFilePhase::Streaming, PutFileFrame::Chunk(_)) => Ok(frame),
+            (PutFilePhase::Streaming, PutFileFrame::Chunk(chunk)) => {
+                self.charge(chunk.len() as u64)?;
+                Ok(frame)
+            }
         }
     }
 
@@ -1432,14 +1532,58 @@ impl PutFileSequencer {
         matches!(self.phase, PutFilePhase::Streaming)
     }
 
-    /// Call when the request stream ends. A stream that ended before the start
-    /// frame is invalid.
-    pub fn finish(&self) -> Result<(), ConversionError> {
-        if self.started() {
-            Ok(())
-        } else {
-            Err(ConversionError::MissingFrameStart("put_file"))
+    /// Bytes accepted so far.
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn charge(&mut self, len: u64) -> Result<(), ConversionError> {
+        let next = self
+            .bytes
+            .checked_add(len)
+            .ok_or(ConversionError::FileTooLarge {
+                len: u64::MAX,
+                max: MAX_FILE_BYTES,
+            })?;
+
+        if next > MAX_FILE_BYTES {
+            return Err(ConversionError::FileTooLarge {
+                len: next,
+                max: MAX_FILE_BYTES,
+            });
         }
+
+        if let Some(expected) = self.expected_size
+            && next > expected
+        {
+            return Err(ConversionError::FileSizeMismatch {
+                expected,
+                actual: next,
+            });
+        }
+
+        self.bytes = next;
+        Ok(())
+    }
+
+    /// Call when the request stream ends. A stream that ended before the start
+    /// frame, or whose byte count differs from a declared `expected_size`, is
+    /// invalid.
+    pub fn finish(&self) -> Result<(), ConversionError> {
+        if !self.started() {
+            return Err(ConversionError::MissingFrameStart("put_file"));
+        }
+
+        if let Some(expected) = self.expected_size
+            && self.bytes != expected
+        {
+            return Err(ConversionError::FileSizeMismatch {
+                expected,
+                actual: self.bytes,
+            });
+        }
+
+        Ok(())
     }
 }
 

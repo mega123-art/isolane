@@ -1453,3 +1453,175 @@ fn stages_remain_distinct_on_the_wire() {
     assert_eq!(policy.code(), Code::Internal);
     assert_eq!(policy.to_detail().stage, pb::ErrorStage::Policy as i32);
 }
+
+// --------------------------------------------------
+// Regression tests added after the Unit 3 review
+// --------------------------------------------------
+
+#[test]
+fn timestamp_upper_bound_is_enforced() {
+    let at_max = timestamp(MAX_PROTO_TIMESTAMP_SECONDS);
+    assert!(convert_timestamp("occurred_at", Some(&at_max)).is_ok());
+
+    let over = timestamp(MAX_PROTO_TIMESTAMP_SECONDS + 1);
+    assert_eq!(
+        convert_timestamp("occurred_at", Some(&over)),
+        Err(ConversionError::InvalidTimestamp("occurred_at"))
+    );
+}
+
+#[test]
+fn workload_spec_error_names_the_failing_timing_field() {
+    use isolane_core::TimingField;
+
+    assert_eq!(
+        workload_spec_error_field(&ValidationError::ZeroDuration(TimingField::Ttl)),
+        "spec.ttl"
+    );
+    assert_eq!(
+        workload_spec_error_field(&ValidationError::ZeroDuration(TimingField::IdleSleepAfter)),
+        "spec.idle_sleep_after"
+    );
+}
+
+fn put_start(expected_size: Option<u64>) -> pb::PutFileRequest {
+    pb::PutFileRequest {
+        payload: Some(pb::put_file_request::Payload::Start(pb::PutFileStart {
+            sandbox: Some(sandbox_ref()),
+            path: "out/file".to_owned(),
+            expected_size,
+        })),
+    }
+}
+
+fn put_chunk(len: usize) -> pb::PutFileRequest {
+    pb::PutFileRequest {
+        payload: Some(pb::put_file_request::Payload::Chunk(vec![0u8; len])),
+    }
+}
+
+#[test]
+fn put_file_sequencer_counts_total_bytes_and_expected_size() {
+    let mut sequencer = PutFileSequencer::new();
+    sequencer.accept(put_start(Some(4))).expect("start");
+    sequencer.accept(put_chunk(2)).expect("first half");
+    sequencer.accept(put_chunk(2)).expect("second half");
+
+    assert_eq!(sequencer.bytes(), 4);
+    assert!(sequencer.finish().is_ok());
+}
+
+#[test]
+fn put_file_sequencer_rejects_total_over_the_declared_size() {
+    let mut sequencer = PutFileSequencer::new();
+    sequencer.accept(put_start(Some(4))).expect("start");
+
+    assert_eq!(
+        sequencer.accept(put_chunk(5)),
+        Err(ConversionError::FileSizeMismatch {
+            expected: 4,
+            actual: 5,
+        })
+    );
+    assert_eq!(sequencer.bytes(), 0, "a rejected chunk is not counted");
+}
+
+#[test]
+fn put_file_sequencer_rejects_short_upload_at_finish() {
+    let mut sequencer = PutFileSequencer::new();
+    sequencer.accept(put_start(Some(4))).expect("start");
+    sequencer.accept(put_chunk(3)).expect("three bytes");
+
+    assert_eq!(
+        sequencer.finish(),
+        Err(ConversionError::FileSizeMismatch {
+            expected: 4,
+            actual: 3,
+        })
+    );
+}
+
+#[test]
+fn put_file_sequencer_rejects_total_over_the_1_gib_limit() {
+    let mut sequencer = PutFileSequencer::new();
+    assert_eq!(
+        sequencer.charge(MAX_FILE_BYTES + 1),
+        Err(ConversionError::FileTooLarge {
+            len: MAX_FILE_BYTES + 1,
+            max: MAX_FILE_BYTES,
+        })
+    );
+}
+
+fn exec_started_frame() -> pb::ExecResponse {
+    pb::ExecResponse {
+        payload: Some(pb::exec_response::Payload::Started(pb::ExecStarted {})),
+    }
+}
+
+fn exec_stdout_frame() -> pb::ExecResponse {
+    pb::ExecResponse {
+        payload: Some(pb::exec_response::Payload::StdoutChunk(vec![1])),
+    }
+}
+
+fn exec_completed_frame(exit_code: u32) -> pb::ExecResponse {
+    pb::ExecResponse {
+        payload: Some(pb::exec_response::Payload::Completed(pb::ExecCompleted {
+            status: Some(pb::exec_completed::Status::ExitCode(exit_code)),
+            truncated: false,
+        })),
+    }
+}
+
+#[test]
+fn exec_response_sequencer_requires_started_first() {
+    let mut sequencer = ExecResponseSequencer::new();
+    assert_eq!(
+        sequencer.accept(exec_stdout_frame()),
+        Err(ConversionError::FrameOrder("exec.started must be first"))
+    );
+    assert_eq!(
+        sequencer.accept(exec_completed_frame(0)),
+        Err(ConversionError::FrameOrder("exec.started must be first"))
+    );
+}
+
+#[test]
+fn exec_response_sequencer_rejects_duplicate_started_and_data_after_completed() {
+    let mut sequencer = ExecResponseSequencer::new();
+    sequencer.accept(exec_started_frame()).expect("started");
+    assert_eq!(
+        sequencer.accept(exec_started_frame()),
+        Err(ConversionError::DuplicateStart("exec response"))
+    );
+
+    sequencer
+        .accept(exec_completed_frame(0))
+        .expect("completed");
+    assert_eq!(
+        sequencer.accept(exec_stdout_frame()),
+        Err(ConversionError::DataAfterCompletion)
+    );
+}
+
+#[test]
+fn exec_response_sequencer_requires_completion() {
+    let mut sequencer = ExecResponseSequencer::new();
+    assert_eq!(
+        sequencer.finish(),
+        Err(ConversionError::MissingFrameStart("exec response"))
+    );
+
+    sequencer.accept(exec_started_frame()).expect("started");
+    assert_eq!(
+        sequencer.finish(),
+        Err(ConversionError::MissingCompletion("exec response"))
+    );
+
+    sequencer
+        .accept(exec_completed_frame(0))
+        .expect("completed");
+    assert!(sequencer.completed());
+    assert!(sequencer.finish().is_ok());
+}
