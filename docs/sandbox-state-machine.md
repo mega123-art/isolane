@@ -88,6 +88,7 @@ The relation is over `(from_state, to_state, cause)`, not just state pairs.
 | Creating | Lost | `Reconciler(HostReboot)` or `Reconciler(RuntimeUnobservable)` | reconciler | host reboot, or the runtime is genuinely unobservable |
 | Running | Sleeping | `Operation { phase: CheckpointReady, .. }` | checkpoint operation | backend `supports_checkpoint`, restore proven, idle re-checked at quiesce |
 | Running | Failed | `RuntimeCrash` | reconciler | confirmed runtime crash |
+| Running | Failed | `InitExited` | worker | PID 1 exited while Running (clean exit, non-zero exit, or signal termination) |
 | Running | Lost | `Reconciler(HostReboot)` or `Reconciler(RuntimeUnobservable)` | reconciler | host reboot, or the runtime is genuinely unobservable |
 | Running | Terminating | `DeleteRequested` or `TtlExpired` | client / GC | delete or TTL |
 | Sleeping | Running | `Operation { phase: RestoreReady, .. }` | wake operation | checkpoint validated, admission succeeded, restore and readiness verified |
@@ -161,6 +162,13 @@ Illegal by construction: any transition out of `Gone`, any self-transition,
    row. The durable, bounded, priority admission queue — with expiry and the
    `AdmissionExpired` cause — is a Phase 08 item; see `phase-08.md`. Queue
    position and priority will be internal metadata, not lifecycle states.
+6. **Init exit is its own cause.** `Running → Failed` accepts `InitExited` when
+   PID 1 exits, whether cleanly, with a non-zero status, or by signal
+   termination. It is distinct from `RuntimeCrash`, which records a crash
+   observed by the runtime/reconciler. The typed status is event detail
+   (`InitExit`: exit code, signal, or unavailable), not a transition cause, so a
+   sandbox never remains `Running` after PID 1 exits and no exit code or signal
+   is fabricated when it could not be observed.
 
 Domain type rules (identifier grammar, version semantics, trust policy,
 workload timing) are recorded in `docs/domain-model.md`. API admission and

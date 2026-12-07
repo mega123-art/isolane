@@ -44,6 +44,17 @@ and identifies one lifetime of that ID.
 `ValidationError::ZeroResource(ResourceKind::{Cpu, Memory, Disk})`. The error
 names the field, not a generic resource error.
 
+CPU and memory are required. **Disk is optional**: `ResourceLimits::disk()`
+returns `Option<DiskBytes>`.
+
+- `None` means the client requested no disk quota.
+- `Some(DiskBytes(n))` means the client requested that quota.
+- `None` never means unlimited host disk access. Phase 1 must still enforce an
+  operator-configured default or a fixed writable-layer bound independent of the
+  request.
+- A requested quota of zero is still invalid: the wire/domain converter must not
+  turn an explicit `0` into `None`, and `DiskBytes::new(0)` rejects it.
+
 Component types cannot be constructed with zero, so `ResourceLimits` cannot be
 built from invalid components. Getters return the exact values supplied.
 
@@ -72,6 +83,10 @@ built from invalid components. Getters return the exact values supplied.
 
 The client declares trust. Operator policy computes effective trust. A request
 handler cannot pick the effective level directly.
+
+At the wire boundary `declared_trust` is optional: absent means `UNTRUSTED`, and
+an explicitly supplied `UNSPECIFIED` or unknown value is invalid. `D-12` records
+the same rule.
 
 ```rust
 let policy = TrustPolicy::require_at_least(TrustLevel::Untrusted);
@@ -121,9 +136,14 @@ WorkloadSpecParams {
 - `idle_sleep_after`: idle interval after which a running sandbox is
   checkpointed and put to sleep.
 
+`needs` is a set. The wire converter rejects unknown and duplicate values rather
+than silently collapsing them.
+
 A zero duration is rejected with
 `ValidationError::ZeroDuration(TimingField::{Ttl, IdleSleepAfter})`; the error
-names the field, and the TTL is validated first. `None` disables the control.
+names the field, and the TTL is validated first. `None` means the client
+supplied no value; operator policy supplies the default, and `None` never means
+"no TTL" or "never sleep".
 
 All fields have read-only getters: `artifact()`, `limits()`, `hostname()`,
 `ttl()`, `idle_sleep_after()`, `security()`, `needs()`, `needs_gpu()`.
@@ -142,6 +162,13 @@ Aggregate rules:
 - `generation` and `owner_tenant` are immutable after construction; only
   getters exist.
 - `spec()` exposes the unchanged workload specification.
+
+### Sandbox references
+
+`SandboxRef` is the validated `(SandboxId, generation)` pair used when targeting
+an existing sandbox. `SandboxRef::new` rejects generation zero. `Sandbox::reference()`
+returns the pair for the aggregate. A bare ID is not a sufficient wire target
+because a later generation may reuse the ID.
 
 ### Version semantics
 
@@ -194,8 +221,43 @@ failing field:
 `TransitionError` also implement `Display` and `std::error::Error`. No error
 carries a secret; the domain has none yet.
 
+`InitExitError::{ExitCodeOutOfRange, SignalOutOfRange}` is returned by the
+typed init-exit constructors and also implements `Display` and
+`std::error::Error`.
+
 ## 10. Crate boundary
 
 `isolane-core` has no dependencies, direct or transitive. Keeping domain types
 free of `serde`, `prost`, `tonic`, `redb` and `tokio` is enforced by
 `scripts/check-architecture.py`.
+
+## 11. Fixed process defaults
+
+Phase 1 does not inherit the host or daemon environment.
+
+- `isolane_core::DEFAULT_EXEC_PATH` is `/usr/local/bin:/usr/bin:/bin`.
+- `isolane_core::exec_path(None)` returns that default; a client-supplied PATH
+  is used verbatim, including an explicit empty value.
+- The fixed init argv (`/bin/sleep infinity`) and empty init environment live in
+  `backend-gvisor::init`.
+
+The full contract, including rootfs requirements, exec environment policy and
+`PutFile` publication/ownership, is recorded in
+`docs/phase1-runtime-contract.md`.
+
+## 12. Init exit detail
+
+`TransitionCause::InitExited` records that PID 1 exited, not why. The typed
+status is `InitExit`:
+
+- `InitExit::ExitCode(u8)` — a clean exit is `ExitCode(0)`; `0..=255` is valid.
+- `InitExit::Signal(u8)` — signal termination; `1..=64` is valid.
+- `InitExit::Unavailable` — the process exited but its status could not be
+  observed. No exit code or signal is fabricated.
+
+Exactly one status is represented by construction. `InitExit::exit_code_from_wire`
+and `InitExit::signal` validate raw unsigned values; the latter enforces the
+signal range. The lifecycle event carries this detail, while the transition table
+continues to accept `Running → Failed` only with `InitExited`.
+
+The wire shape and conversion rules are recorded in `proto-contract.md`.

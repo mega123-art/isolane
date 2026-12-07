@@ -30,6 +30,8 @@ stateDiagram-v2
 
 `delete --force` is available while running, but it skips the normal stop-and-wait sequence. It should not be the normal teardown path.
 
+Runtime `Stopped` is not a domain state. When PID 1 exits while the sandbox is `Running` — cleanly, with a non-zero status, or by signal termination — the domain commits `Running → Failed` with `TransitionCause::InitExited`. That cause is distinct from `RuntimeCrash`. The typed `InitExit` detail records the exit code, signal, or unavailable status. Phase 1 uses the fixed init `/bin/sleep infinity`; see `docs/phase1-runtime-contract.md` and `docs/proto-contract.md`.
+
 ## 3. Observed legal and refused operations
 
 | Current state | Operation | Observed result |

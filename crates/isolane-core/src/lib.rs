@@ -10,8 +10,10 @@
 //! `docs/domain-model.md` and the lifecycle in `docs/sandbox-state-machine.md`.
 
 pub mod domain;
+pub mod exec;
 
 pub use domain::*;
+pub use exec::*;
 
 #[cfg(test)]
 mod tests;

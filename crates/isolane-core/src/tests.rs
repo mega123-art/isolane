@@ -52,7 +52,15 @@ fn sample_limits() -> ResourceLimits {
     ResourceLimits::new(
         CpuMillicores::new(1_000).expect("nonzero cpu"),
         MemoryBytes::new(512 * 1024 * 1024).expect("nonzero memory"),
-        DiskBytes::new(1024 * 1024 * 1024).expect("nonzero disk"),
+        Some(DiskBytes::new(1024 * 1024 * 1024).expect("nonzero disk")),
+    )
+}
+
+fn sample_limits_without_disk() -> ResourceLimits {
+    ResourceLimits::new(
+        CpuMillicores::new(1_000).expect("nonzero cpu"),
+        MemoryBytes::new(512 * 1024 * 1024).expect("nonzero memory"),
+        None,
     )
 }
 
@@ -144,6 +152,7 @@ fn transition_cause_kind(cause: &TransitionCause) -> &'static str {
         TransitionCause::CreationWorkerFailed => "CreationWorkerFailed",
         TransitionCause::CancellationAfterClaim => "CancellationAfterClaim",
         TransitionCause::RuntimeCrash => "RuntimeCrash",
+        TransitionCause::InitExited => "InitExited",
         TransitionCause::DeleteRequested => "DeleteRequested",
         TransitionCause::TtlExpired => "TtlExpired",
         TransitionCause::CleanupRequested => "CleanupRequested",
@@ -180,6 +189,7 @@ fn all_causes() -> Vec<TransitionCause> {
         TransitionCause::CreationWorkerFailed,
         TransitionCause::CancellationAfterClaim,
         TransitionCause::RuntimeCrash,
+        TransitionCause::InitExited,
         TransitionCause::DeleteRequested,
         TransitionCause::TtlExpired,
         TransitionCause::CleanupRequested,
@@ -249,6 +259,7 @@ fn expected_legal_triples() -> Vec<(SandboxState, SandboxState, TransitionCause)
         (S::Creating, S::Lost, C::Reconciler(R::RuntimeUnobservable)),
         // Running
         (S::Running, S::Failed, C::RuntimeCrash),
+        (S::Running, S::Failed, C::InitExited),
         (S::Running, S::Lost, C::Reconciler(R::HostReboot)),
         (S::Running, S::Lost, C::Reconciler(R::RuntimeUnobservable)),
         (S::Running, S::Terminating, C::DeleteRequested),
@@ -459,6 +470,88 @@ fn ttl_expiry_only_terminates_running_or_sleeping() {
             "{from} -> {to} must not be authorized by ttl expiry"
         );
     }
+}
+
+#[test]
+fn init_exit_transitions_running_to_failed() {
+    use SandboxState as S;
+
+    // Unit 2 has no durable event store; the lifecycle event reason *is* the
+    // transition cause the caller retains. This vector stands in for the event
+    // log the daemon will persist in Unit 8.
+    let mut events: Vec<(SandboxState, SandboxState, TransitionCause)> = Vec::new();
+
+    // A clean exit (status 0) and a non-zero exit both commit the same
+    // transition. The exit code and signal belong to the lifecycle event
+    // payload; the cause records that PID 1 exited, not why.
+    for scenario in ["clean init exit", "non-zero init exit"] {
+        let mut sandbox = new_sandbox();
+
+        sandbox
+            .transition(S::Creating, &TransitionCause::Admission)
+            .expect("admission is legal");
+        sandbox
+            .transition(S::Running, &TransitionCause::CreationWorkerReady)
+            .expect("readiness is legal");
+
+        let cause = TransitionCause::InitExited;
+        let committed = sandbox
+            .transition(S::Failed, &cause)
+            .unwrap_or_else(|error| panic!("{scenario} must commit Running -> Failed: {error}"));
+
+        assert_eq!(committed.from(), S::Running);
+        assert_eq!(committed.to(), S::Failed);
+        assert_eq!(committed.version(), 3);
+
+        assert_eq!(
+            sandbox.state(),
+            S::Failed,
+            "the sandbox must not remain Running after PID 1 exits ({scenario})"
+        );
+        assert_eq!(sandbox.version(), 3);
+
+        // The caller keeps the cause it will record as the event reason.
+        events.push((committed.from(), committed.to(), cause.clone()));
+    }
+
+    let expected = (
+        SandboxState::Running,
+        SandboxState::Failed,
+        TransitionCause::InitExited,
+    );
+
+    assert_eq!(events, vec![expected.clone(), expected]);
+    assert_ne!(
+        TransitionCause::InitExited,
+        TransitionCause::RuntimeCrash,
+        "init exit must stay distinct from a confirmed runtime crash"
+    );
+}
+
+#[test]
+fn init_exit_only_authorizes_running_to_failed() {
+    use SandboxState as S;
+
+    let cause = TransitionCause::InitExited;
+
+    for from in ALL_STATES {
+        for to in ALL_STATES {
+            let expected = from == S::Running && to == S::Failed;
+
+            assert_eq!(
+                can_transition(from, to, &cause),
+                expected,
+                "{from} -> {to} via {cause} must be {}",
+                if expected { "accepted" } else { "rejected" }
+            );
+        }
+    }
+
+    assert_eq!(
+        check_transition(S::Running, S::Failed, &cause),
+        Ok(()),
+        "init exit is the authorized cause for Running -> Failed"
+    );
 }
 
 #[test]
@@ -860,10 +953,39 @@ fn resource_limits_preserve_values() {
     assert_eq!(memory.get(), 1);
     assert_eq!(disk.get(), u64::MAX);
 
-    let limits = ResourceLimits::new(cpu, memory, disk);
+    let limits = ResourceLimits::new(cpu, memory, Some(disk));
     assert_eq!(limits.cpu(), cpu);
     assert_eq!(limits.memory(), memory);
-    assert_eq!(limits.disk(), disk);
+    assert_eq!(limits.disk(), Some(disk));
+
+    let without_disk = ResourceLimits::new(cpu, memory, None);
+    assert_eq!(without_disk.cpu(), cpu);
+    assert_eq!(without_disk.memory(), memory);
+    assert_eq!(
+        without_disk.disk(),
+        None,
+        "absent disk means no client-requested quota"
+    );
+}
+
+#[test]
+fn absent_disk_is_not_zero_and_not_unlimited() {
+    // Zero can still not be constructed as a DiskBytes value.
+    assert_eq!(
+        DiskBytes::new(0),
+        Err(ValidationError::ZeroResource(ResourceKind::Disk))
+    );
+
+    let limits = sample_limits_without_disk();
+    assert_eq!(limits.disk(), None);
+
+    let spec = WorkloadSpec::new(WorkloadSpecParams {
+        limits,
+        ..sample_params()
+    })
+    .expect("a spec without a disk request is valid");
+
+    assert_eq!(spec.limits().disk(), None);
 }
 
 // --------------------------------------------------
@@ -1254,4 +1376,85 @@ fn validation_errors_are_descriptive() {
             .to_string()
             .contains("generation")
     );
+}
+
+// --------------------------------------------------
+// Exec environment tests
+// --------------------------------------------------
+
+#[test]
+fn exec_path_defaults_to_the_fixed_phase1_value() {
+    assert_eq!(DEFAULT_EXEC_PATH, "/usr/local/bin:/usr/bin:/bin");
+
+    // The resolver is a pure function of the client input; it cannot read the
+    // process environment. The host PATH never leaks into the default.
+    assert_eq!(exec_path(None), DEFAULT_EXEC_PATH);
+
+    // A client-supplied PATH is used verbatim, including an explicit empty one.
+    assert_eq!(exec_path(Some("/opt/bin:/bin")), "/opt/bin:/bin");
+    assert_eq!(exec_path(Some("")), "");
+}
+
+// --------------------------------------------------
+// Sandbox reference and init-exit detail tests
+// --------------------------------------------------
+
+#[test]
+fn sandbox_ref_requires_a_nonzero_generation() {
+    let id = sandbox_id("sandbox-1");
+
+    assert_eq!(
+        SandboxRef::new(id.clone(), 0),
+        Err(SandboxError::InvalidGeneration)
+    );
+
+    let reference = SandboxRef::new(id.clone(), 7).expect("generation 7 is valid");
+    assert_eq!(reference.id(), &id);
+    assert_eq!(reference.generation(), 7);
+    assert_eq!(reference.to_string(), "sandbox-1@7");
+}
+
+#[test]
+fn sandbox_reference_matches_the_aggregate() {
+    let sandbox = new_sandbox();
+    let reference = sandbox.reference();
+
+    assert_eq!(reference.id(), sandbox.id());
+    assert_eq!(reference.generation(), sandbox.generation());
+}
+
+#[test]
+fn init_exit_statuses_are_typed_and_range_checked() {
+    // Exit code zero is a present value, not absence.
+    assert_eq!(InitExit::exit_code(0), InitExit::ExitCode(0));
+    assert_eq!(InitExit::exit_code(255), InitExit::ExitCode(255));
+
+    assert_eq!(
+        InitExit::exit_code_from_wire(256),
+        Err(InitExitError::ExitCodeOutOfRange {
+            value: 256,
+            max: 255
+        })
+    );
+
+    assert_eq!(InitExit::signal(1), Ok(InitExit::Signal(1)));
+    assert_eq!(InitExit::signal(64), Ok(InitExit::Signal(64)));
+    assert_eq!(
+        InitExit::signal(0),
+        Err(InitExitError::SignalOutOfRange {
+            value: 0,
+            min: 1,
+            max: 64
+        })
+    );
+    assert_eq!(
+        InitExit::signal(65),
+        Err(InitExitError::SignalOutOfRange {
+            value: 65,
+            min: 1,
+            max: 64
+        })
+    );
+
+    assert_eq!(InitExit::unavailable(), InitExit::Unavailable);
 }

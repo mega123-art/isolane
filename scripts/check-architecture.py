@@ -51,9 +51,20 @@ ALLOWED_WORKSPACE_EDGES = {
     },
 }
 
-# No third-party dependencies are approved yet.
+# Third-party dependencies are approved only for the protocol adapter.
+# `isolane-core` remains dependency-free; the checker verifies that no
+# Prost/Tonic dependency is reachable from it.
 ALLOWED_EXTERNAL_EDGES = {
     name: set() for name in WORKSPACE_ROLES
+}
+
+ALLOWED_EXTERNAL_EDGES["isolane-proto"] = {
+    ("prost", "normal"),
+    ("prost-types", "normal"),
+    ("tonic", "normal"),
+    ("tonic-prost", "normal"),
+    ("protoc-bin-vendored", "build"),
+    ("tonic-prost-build", "build"),
 }
 
 CORE_FORBIDDEN_TRANSITIVE = {

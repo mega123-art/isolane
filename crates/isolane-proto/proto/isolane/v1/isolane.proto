@@ -1,0 +1,450 @@
+// Isolane Phase 1 public API.
+//
+// This is the checked-in Unit 3 schema. It follows the approved revised
+// contract table, with the later approved corrections:
+//   - ResourceLimits.disk_bytes is optional; absent means no quota request.
+//   - CreateRequest.idempotency_key is optional; absent means no guarantee.
+//   - WorkloadSpec.declared_trust is optional; absent means UNTRUSTED.
+//   - SandboxResponse.effective_trust is required and server-computed.
+//   - SandboxResponse.created_at is optional in Phase 1; absence is allowed.
+//   - SandboxEvent.detail carries the typed InitExit (field 6).
+//
+// Field numbers are permanent once a client is generated. Removed numbers and
+// names are reserved.
+//
+// Deliberately absent from v1:
+//   - Sleep and Wake RPCs (Phase 7).
+//   - Egress policy fields.
+//   - Secret-reference fields.
+//   - Any tenant field. The tenant comes from the authenticated principal.
+//   - Any host path, PID, socket path or other host-local handle.
+
+syntax = "proto3";
+
+package isolane.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/isolane/isolane/gen/isolane/v1;isolanev1";
+
+service Isolane {
+  // Create is asynchronous. An accepted request returns Pending immediately;
+  // Watch is the readiness signal. Phase 1 rejects with RESOURCE_EXHAUSTED
+  // before persisting when capacity is unavailable.
+  rpc Create(CreateRequest) returns (SandboxResponse);
+
+  // List is tenant-filtered and keyset-paginated. It never returns a Gone
+  // sandbox and never allows the client to choose a tenant.
+  rpc List(ListRequest) returns (ListResponse);
+
+  // Exec is bidirectional streaming. The first client message must be
+  // ExecStart. stdout and stderr share one output budget.
+  rpc Exec(stream ExecRequest) returns (stream ExecResponse);
+
+  // PutFile is client-streaming. The first message must be PutFileStart;
+  // data messages are at most 64 KiB.
+  rpc PutFile(stream PutFileRequest) returns (PutFileResponse);
+
+  // GetFile is server-streaming. The first message is GetFileMetadata followed
+  // by data messages of at most 64 KiB.
+  rpc GetFile(GetFileRequest) returns (stream GetFileResponse);
+
+  // Delete is synchronous: it returns only after the sandbox is Gone.
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+
+  // Watch replays committed events after `after_sequence` and then streams new
+  // ones. If the requested sequence is no longer retained, the server returns a
+  // typed OUT_OF_RANGE detail rather than silently skipping events.
+  rpc Watch(WatchRequest) returns (stream SandboxEvent);
+
+  // Usage reports a bounded window. A supplied window is clamped to creation
+  // time and now, and its span is at most 30 days.
+  rpc Usage(UsageRequest) returns (UsageResponse);
+
+  // Sleep and Wake are deferred to Phase 7.
+}
+
+// A sandbox identity. Every request that targets an existing sandbox uses this
+// message; a bare ID is not enough because a later generation may reuse it.
+message SandboxRef {
+  string sandbox_id = 1;
+  // Must be greater than zero. Zero is not a valid lifetime.
+  uint64 generation = 2;
+}
+
+enum SandboxState {
+  SANDBOX_STATE_UNSPECIFIED = 0;
+  SANDBOX_STATE_PENDING = 1;
+  SANDBOX_STATE_CREATING = 2;
+  SANDBOX_STATE_RUNNING = 3;
+  SANDBOX_STATE_SLEEPING = 4;
+  SANDBOX_STATE_FAILED = 5;
+  SANDBOX_STATE_LOST = 6;
+  SANDBOX_STATE_TERMINATING = 7;
+  SANDBOX_STATE_GONE = 8;
+}
+
+enum TrustLevel {
+  TRUST_LEVEL_UNSPECIFIED = 0;
+  TRUST_LEVEL_TRUSTED = 1;
+  TRUST_LEVEL_UNTRUSTED = 2;
+  TRUST_LEVEL_HOSTILE = 3;
+}
+
+enum WorkloadNeed {
+  WORKLOAD_NEED_UNSPECIFIED = 0;
+  WORKLOAD_NEED_DOCKER = 1;
+  WORKLOAD_NEED_KVM = 2;
+  WORKLOAD_NEED_NESTED_VIRT = 3;
+}
+
+enum BackendType {
+  BACKEND_TYPE_UNSPECIFIED = 0;
+  BACKEND_TYPE_GVISOR = 1;
+  BACKEND_TYPE_FIRECRACKER = 2;
+  BACKEND_TYPE_WASMTIME = 3;
+}
+
+// The three error stages stay distinct on the wire and in Rust:
+// conversion (invalid argument), capability (unsupported or unimplemented),
+// and policy (denied or a policy invariant violation).
+enum ErrorStage {
+  ERROR_STAGE_UNSPECIFIED = 0;
+  ERROR_STAGE_CONVERSION = 1;
+  ERROR_STAGE_CAPABILITY = 2;
+  ERROR_STAGE_POLICY = 3;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INVALID_ARGUMENT = 1;
+  ERROR_CODE_FAILED_PRECONDITION = 2;
+  ERROR_CODE_UNIMPLEMENTED = 3;
+  ERROR_CODE_NOT_FOUND = 4;
+  ERROR_CODE_RESOURCE_EXHAUSTED = 5;
+  ERROR_CODE_PERMISSION_DENIED = 6;
+  ERROR_CODE_INTERNAL = 7;
+  ERROR_CODE_OUT_OF_RANGE = 8;
+}
+
+message CreateRequest {
+  // Optional. Absent means Phase 1 makes no idempotency guarantee. An explicit
+  // empty string is invalid; a non-empty key of at most 128 bytes is not
+  // silently ignored: Phase 1 returns UNIMPLEMENTED.
+  optional string idempotency_key = 1;
+
+  // Required. Missing is an invalid argument, never an empty default spec.
+  WorkloadSpec spec = 2;
+}
+
+message SandboxResponse {
+  string sandbox_id = 1;
+  // Greater than zero.
+  uint64 generation = 2;
+  SandboxState state = 3;
+  // Always assigned before Create is accepted.
+  BackendType backend = 4;
+  // Domain aggregate version, distinct from generation.
+  uint64 version = 5;
+  // Optional in Phase 1: absence means the daemon has not recorded a creation
+  // timestamp yet. It is not a malformed response.
+  google.protobuf.Timestamp created_at = 6;
+  // Required and server-computed. Omitted or UNSPECIFIED is invalid; a client
+  // never chooses this value.
+  optional TrustLevel effective_trust = 7;
+  // Operator-only and read-only. There is no client-settable pinned field.
+  bool pinned = 8;
+}
+
+message WorkloadSpec {
+  // Required.
+  ResourceLimits resources = 1;
+
+  // Required oneof. Neither variant present is an invalid argument.
+  oneof artifact {
+    OciImage image = 2;
+    WasmModule wasm_module = 3;
+  }
+
+  // Optional. Absent means UNTRUSTED. Present UNSPECIFIED or an unknown value
+  // is invalid.
+  optional TrustLevel declared_trust = 4;
+
+  // A set. UNSPECIFIED, unknown values, and duplicate values are rejected.
+  repeated WorkloadNeed needs = 5;
+
+  // False by default. True is valid input but unsupported in Phase 1.
+  bool needs_gpu = 6;
+
+  // Optional. Absent derives the hostname from the sandbox ID. When present,
+  // the value must be a single lowercase RFC 1123 label; an explicit empty
+  // string is invalid, not absent.
+  optional string hostname = 7;
+
+  // Optional. Absent means the operator policy default applies; it never means
+  // "no TTL". Present values must be strictly positive.
+  google.protobuf.Duration ttl = 8;
+
+  // Optional. Absent means the operator policy default applies; it never means
+  // "never sleep". Present values must be strictly positive.
+  google.protobuf.Duration idle_sleep_after = 9;
+}
+
+message OciImage {
+  // Canonical lowercase `sha256:` digest. Tags are not identity on the wire.
+  string digest = 1;
+}
+
+message WasmModule {
+  // Canonical lowercase `sha256:` digest. Tags are not identity on the wire.
+  string digest = 1;
+}
+
+message ResourceLimits {
+  // Required in Phase 1; zero rejected.
+  optional uint32 cpu_millicores = 1;
+
+  // Required in Phase 1; zero rejected.
+  optional uint64 memory_bytes = 2;
+
+  // Optional. Absent means no client-requested disk quota; it does not mean
+  // unlimited host disk. An explicit 0 is invalid. A non-zero value is a valid
+  // domain request but Phase 1 returns FAILED_PRECONDITION because it cannot
+  // enforce a disk quota yet.
+  optional uint64 disk_bytes = 3;
+}
+
+// List
+
+message ListRequest {
+  // Zero means the server default of 50; the maximum is 100.
+  uint32 page_size = 1;
+  // Empty means the first page. Otherwise an opaque, tenant-bound keyset token
+  // over store order: created_seq descending, sandbox_id ascending as tie-break.
+  string page_token = 2;
+}
+
+message SandboxSummary {
+  string sandbox_id = 1;
+  // Greater than zero.
+  uint64 generation = 2;
+  SandboxState state = 3;
+  BackendType backend = 4;
+  uint64 version = 5;
+  // Optional in Phase 1, as on SandboxResponse.
+  google.protobuf.Timestamp created_at = 6;
+  bool pinned = 7;
+}
+
+message ListResponse {
+  // Only sandboxes owned by the authenticated tenant. Gone is excluded.
+  repeated SandboxSummary sandboxes = 1;
+  // Empty when there are no more results.
+  string next_page_token = 2;
+}
+
+// Delete
+
+message DeleteRequest {
+  SandboxRef sandbox = 1;
+}
+
+// Empty for the Phase 1 blueprint. A successful response means the sandbox is
+// already Gone.
+message DeleteResponse {}
+
+// Exec
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message ExecStart {
+  SandboxRef sandbox = 1;
+  // argv is a list, never a shell string. Required and non-empty; argv[0] must
+  // be non-empty; NUL bytes are rejected.
+  repeated string argv = 2;
+  // Repeated for deterministic ordering. Duplicate names are rejected; the
+  // total encoded environment size is bounded.
+  repeated EnvVar env = 3;
+  // Optional. Absent uses `/` in Phase 1; there is no image configuration.
+  // Resolved inside the sandbox, never on the host.
+  optional string working_directory = 4;
+}
+
+message ExecRequest {
+  oneof payload {
+    // Must be the first client message and must appear exactly once.
+    ExecStart start = 1;
+    // At most 64 KiB; empty chunks are rejected. Meaningful only after start.
+    bytes stdin_chunk = 2;
+  }
+  // Removed: bidi half-close is the only stdin EOF signal.
+  reserved 3;
+  reserved "stdin_eof";
+}
+
+message ExecStarted {}
+
+message ExecCompleted {
+  // Exactly one termination result is set. Exit code zero is a present value,
+  // not absence.
+  oneof status {
+    // 0..255 inclusive.
+    uint32 exit_code = 1;
+    // 1..64 inclusive.
+    uint32 signal = 2;
+  }
+  // True when output was cut off by the shared cap. The server keeps draining
+  // and discarding output and still reports the child's real status.
+  bool truncated = 3;
+}
+
+message ExecResponse {
+  oneof payload {
+    ExecStarted started = 1;
+    // At most 64 KiB per message. stdout and stderr share the total output cap.
+    bytes stdout_chunk = 2;
+    // At most 64 KiB per message. stdout and stderr share the total output cap.
+    bytes stderr_chunk = 3;
+    ExecCompleted completed = 4;
+  }
+}
+
+// File transfer
+
+message PutFileStart {
+  SandboxRef sandbox = 1;
+  // Sandbox-relative path. Absolute paths, `..` traversal and symlink escapes
+  // are rejected by the server.
+  string path = 2;
+  // Optional. Checked against the per-transfer limit before the first byte is
+  // written. Absent still enforces the limit while streaming.
+  optional uint64 expected_size = 3;
+}
+
+message PutFileRequest {
+  oneof payload {
+    // Must be the first message and must appear exactly once.
+    PutFileStart start = 1;
+    // At most 64 KiB; empty chunks are rejected.
+    bytes chunk = 2;
+  }
+}
+
+message PutFileResponse {
+  uint64 bytes_written = 1;
+  // The pre-freeze draft used fields 2 and 3. They are not part of the
+  // approved table and must not be reused.
+  reserved 2, 3;
+}
+
+message GetFileRequest {
+  SandboxRef sandbox = 1;
+  // Sandbox-relative path with the same validation as PutFile.
+  string path = 2;
+}
+
+message GetFileMetadata {
+  uint64 size_bytes = 1;
+}
+
+message GetFileResponse {
+  oneof payload {
+    // First response frame.
+    GetFileMetadata metadata = 1;
+    // At most 64 KiB; empty chunks are rejected.
+    bytes chunk = 2;
+  }
+}
+
+// Events
+
+message WatchRequest {
+  SandboxRef sandbox = 1;
+  // Replay starts strictly after this sequence. Zero requests replay from the
+  // first retained event.
+  uint64 after_sequence = 2;
+}
+
+message SandboxEvent {
+  // Event sequence within one sandbox lifetime. Starts at 1.
+  uint64 sequence = 1;
+  // UNSPECIFIED for the first creation event, meaning there was no previous
+  // state. Every later event must name a state.
+  SandboxState previous_state = 2;
+  SandboxState current_state = 3;
+  google.protobuf.Timestamp occurred_at = 4;
+  // Descriptive only, at most 256 bytes, and redacted by the server. Clients
+  // must not branch on this free-form value.
+  string reason = 5;
+
+  oneof detail {
+    // Set only when the event records InitExited. Old v1 clients ignore this
+    // field and still see the transition in fields 2 and 3.
+    InitExit init_exit = 6;
+  }
+}
+
+message InitExit {
+  // Exactly one status is set. A clean exit is ExitCode(0), not absence.
+  oneof status {
+    // 0..255 inclusive.
+    uint32 exit_code = 1;
+    // 1..64 inclusive.
+    uint32 signal = 2;
+    // The process exited but its status could not be observed. The daemon must
+    // not fabricate an exit code or signal in this case.
+    google.protobuf.Empty unavailable = 3;
+  }
+}
+
+// Usage
+
+message UsageRequest {
+  SandboxRef sandbox = 1;
+  // Absent means since creation. Supplied with `to`, must be earlier.
+  google.protobuf.Timestamp from = 2;
+  // Absent means now. Supplied with `from`, must be later.
+  google.protobuf.Timestamp to = 3;
+}
+
+message UsageResponse {
+  // Actual start and end of the returned window.
+  google.protobuf.Timestamp window_start = 1;
+  google.protobuf.Timestamp window_end = 2;
+
+  // Absent when no valid samples were available; never reported as zero.
+  optional uint64 awake_seconds = 3;
+  optional uint64 cpu_usage_usec = 4;
+  optional uint64 memory_avg_bytes = 5;
+  optional uint64 memory_peak_bytes = 6;
+  optional uint64 disk_read_bytes = 7;
+  optional uint64 disk_write_bytes = 8;
+
+  // Number of valid meter samples.
+  uint64 sample_count = 9;
+  // True when expected samples are missing.
+  bool partial = 10;
+}
+
+// Typed status detail
+
+message WatchOutOfRange {
+  uint64 requested_after_sequence = 1;
+  uint64 earliest_available_sequence = 2;
+}
+
+message ErrorDetail {
+  ErrorCode code = 1;
+  ErrorStage stage = 2;
+  string field = 3;
+  string message = 4;
+
+  oneof detail {
+    WatchOutOfRange watch_out_of_range = 5;
+  }
+}

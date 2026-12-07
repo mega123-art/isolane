@@ -340,6 +340,41 @@ define_id!(
      Uses the same grammar as [`SandboxId`]."
 );
 
+/// A sandbox identity: a logical ID plus the lifetime that currently owns it.
+///
+/// The generation must be greater than zero. A bare ID is not enough to target
+/// a sandbox because an ID can be reused by a later generation; operations and
+/// event filters carry both parts.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SandboxRef {
+    id: SandboxId,
+    generation: u64,
+}
+
+impl SandboxRef {
+    pub fn new(id: SandboxId, generation: u64) -> Result<Self, SandboxError> {
+        if generation == 0 {
+            return Err(SandboxError::InvalidGeneration);
+        }
+
+        Ok(Self { id, generation })
+    }
+
+    pub fn id(&self) -> &SandboxId {
+        &self.id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl fmt::Display for SandboxRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}", self.id, self.generation)
+    }
+}
+
 // --------------------------------------------------
 // Resource units
 // --------------------------------------------------
@@ -384,16 +419,22 @@ define_resource!(
     "Disk limit in bytes; must be greater than zero."
 );
 
-/// A complete, non-zero resource grant.
+/// A complete resource grant.
+///
+/// CPU and memory are required. Disk is optional: `None` means the client
+/// requested no disk quota. `None` does **not** mean unlimited host disk
+/// access; Phase 1 must still enforce an operator-configured default or a fixed
+/// writable-layer bound. A requested disk quota of zero is invalid and is
+/// rejected by [`DiskBytes::new`] before a `ResourceLimits` can be built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResourceLimits {
     cpu: CpuMillicores,
     memory: MemoryBytes,
-    disk: DiskBytes,
+    disk: Option<DiskBytes>,
 }
 
 impl ResourceLimits {
-    pub fn new(cpu: CpuMillicores, memory: MemoryBytes, disk: DiskBytes) -> Self {
+    pub fn new(cpu: CpuMillicores, memory: MemoryBytes, disk: Option<DiskBytes>) -> Self {
         Self { cpu, memory, disk }
     }
 
@@ -405,7 +446,10 @@ impl ResourceLimits {
         self.memory
     }
 
-    pub fn disk(&self) -> DiskBytes {
+    /// The client-requested disk quota, if any.
+    ///
+    /// `None` means no request was made; it is not an unlimited grant.
+    pub fn disk(&self) -> Option<DiskBytes> {
         self.disk
     }
 }
@@ -680,6 +724,9 @@ pub enum WorkloadNeed {
 /// - `ttl`: total lifetime of the sandbox, after which it is terminated.
 /// - `idle_sleep_after`: idle interval after which a running sandbox is
 ///   checkpointed and put to sleep.
+///
+/// `None` means the client supplied no value; the application resolves it from
+/// operator policy. It never means "no TTL" or "never sleep".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WorkloadTiming {
     pub ttl: Option<Duration>,
@@ -687,7 +734,7 @@ pub struct WorkloadTiming {
 }
 
 impl WorkloadTiming {
-    /// No TTL and no idle sleep.
+    /// No client-specified timing values; operator policy supplies the defaults.
     pub const fn none() -> Self {
         Self {
             ttl: None,
@@ -728,7 +775,9 @@ impl WorkloadSpec {
     /// Validate and build a workload specification.
     ///
     /// A zero `ttl` or `idle_sleep_after` is rejected as
-    /// [`ValidationError::ZeroDuration`]; `None` means the control is disabled.
+    /// [`ValidationError::ZeroDuration`]. `None` means the client supplied no
+    /// value; operator policy supplies the default, and `None` never means
+    /// "never".
     pub fn new(params: WorkloadSpecParams) -> Result<Self, ValidationError> {
         if params.timing.ttl.is_some_and(|d| d.is_zero()) {
             return Err(ValidationError::ZeroDuration(TimingField::Ttl));
@@ -902,6 +951,15 @@ pub enum TransitionCause {
     CancellationAfterClaim,
     /// A confirmed runtime crash was observed.
     RuntimeCrash,
+    /// PID 1 of the sandbox exited while the sandbox was `Running`.
+    ///
+    /// This covers a clean exit (status 0), a non-zero exit, and signal
+    /// termination. The typed status belongs to the lifecycle event detail
+    /// ([`InitExit`]), not to the transition cause: the cause records that init
+    /// exited, not why. It is deliberately distinct from
+    /// [`TransitionCause::RuntimeCrash`], which is a crash observed by the
+    /// runtime/reconciler.
+    InitExited,
     /// A client requested deletion.
     DeleteRequested,
     /// The sandbox TTL expired.
@@ -933,6 +991,7 @@ impl fmt::Display for TransitionCause {
             Self::CreationWorkerFailed => f.write_str("creation worker failure"),
             Self::CancellationAfterClaim => f.write_str("cancellation after claim"),
             Self::RuntimeCrash => f.write_str("runtime crash"),
+            Self::InitExited => f.write_str("init exited"),
             Self::DeleteRequested => f.write_str("delete requested"),
             Self::TtlExpired => f.write_str("ttl expired"),
             Self::CleanupRequested => f.write_str("cleanup requested"),
@@ -945,6 +1004,96 @@ impl fmt::Display for TransitionCause {
         }
     }
 }
+
+// --------------------------------------------------
+// Init exit detail
+// --------------------------------------------------
+
+/// Maximum exit code representable by a process status.
+pub const MAX_INIT_EXIT_CODE: u8 = u8::MAX;
+
+/// Minimum termination signal number.
+pub const MIN_INIT_SIGNAL: u8 = 1;
+
+/// Maximum termination signal number accepted by the Phase 1 contract.
+pub const MAX_INIT_SIGNAL: u8 = 64;
+
+/// Why PID 1 of a sandbox exited while the sandbox was `Running`.
+///
+/// Exactly one status is represented. A clean exit is [`InitExit::ExitCode`]
+/// with value `0`; absence is never used for that case. [`InitExit::Unavailable`]
+/// means the process exited but its status could not be observed, so no exit
+/// code or signal may be fabricated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InitExit {
+    /// The process exited with this status, in `0..=255`.
+    ExitCode(u8),
+    /// The process was terminated by this signal, in `1..=64`.
+    Signal(u8),
+    /// The process exited but its status was not observable.
+    Unavailable,
+}
+
+impl InitExit {
+    /// Build an exit-code status. Every `u8` (including zero) is valid.
+    pub const fn exit_code(value: u8) -> Self {
+        Self::ExitCode(value)
+    }
+
+    /// Validate and build a signal status from an unsigned wire value.
+    pub fn signal(value: u32) -> Result<Self, InitExitError> {
+        if !(u32::from(MIN_INIT_SIGNAL)..=u32::from(MAX_INIT_SIGNAL)).contains(&value) {
+            return Err(InitExitError::SignalOutOfRange {
+                value,
+                min: MIN_INIT_SIGNAL,
+                max: MAX_INIT_SIGNAL,
+            });
+        }
+
+        Ok(Self::Signal(value as u8))
+    }
+
+    /// Validate and build an exit-code status from an unsigned wire value.
+    pub fn exit_code_from_wire(value: u32) -> Result<Self, InitExitError> {
+        if value > u32::from(MAX_INIT_EXIT_CODE) {
+            return Err(InitExitError::ExitCodeOutOfRange {
+                value,
+                max: MAX_INIT_EXIT_CODE,
+            });
+        }
+
+        Ok(Self::ExitCode(value as u8))
+    }
+
+    /// The process exited but its status could not be observed.
+    pub const fn unavailable() -> Self {
+        Self::Unavailable
+    }
+}
+
+/// A rejected init-exit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitExitError {
+    /// The exit code was greater than 255.
+    ExitCodeOutOfRange { value: u32, max: u8 },
+    /// The signal number was outside `1..=64`.
+    SignalOutOfRange { value: u32, min: u8, max: u8 },
+}
+
+impl fmt::Display for InitExitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ExitCodeOutOfRange { value, max } => {
+                write!(f, "init exit code must be at most {max}, got {value}")
+            }
+            Self::SignalOutOfRange { value, min, max } => {
+                write!(f, "init signal must be in {min}..={max}, got {value}")
+            }
+        }
+    }
+}
+
+impl Error for InitExitError {}
 
 // --------------------------------------------------
 // Transition rules
@@ -981,6 +1130,7 @@ pub fn transition_allowed(from: SandboxState, to: SandboxState, cause: &Transiti
             },
         ) => true,
         (S::Running, S::Failed, C::RuntimeCrash) => true,
+        (S::Running, S::Failed, C::InitExited) => true,
         (S::Running, S::Lost, C::Reconciler(R::HostReboot | R::RuntimeUnobservable)) => true,
         (S::Running, S::Terminating, C::DeleteRequested | C::TtlExpired) => true,
 
@@ -1177,6 +1327,14 @@ impl Sandbox {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The validated `(id, generation)` pair used by the wire contract.
+    pub fn reference(&self) -> SandboxRef {
+        SandboxRef {
+            id: self.id.clone(),
+            generation: self.generation,
+        }
     }
 
     pub fn version(&self) -> u64 {

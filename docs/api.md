@@ -3,6 +3,10 @@
 This records D-13 and D-14. It is the contract Unit 3's protobuf and Unit 4's
 identity layer must implement.
 
+Phase 1 RPCs: `Create`, `List`, `Exec`, `PutFile`, `GetFile`, `Delete`, `Watch`,
+`Usage`. `List` is tenant-filtered and excludes Gone sandboxes. `Sleep` and
+`Wake` are deferred to Phase 7.
+
 ## 1. Create and admission (D-13)
 
 `Create` is **asynchronous**. The API does not wait for a runtime.
@@ -89,6 +93,12 @@ list endpoint.
 | Queue full (Phase 08) | `RESOURCE_EXHAUSTED`, no sandbox row |
 | Queued entry expired (Phase 08) | sandbox `Failed`, `AdmissionExpired` reason |
 | Invalid identifier, digest, hostname, zero limit/duration | `INVALID_ARGUMENT` with the field name |
+| Explicit disk zero, empty idempotency key, missing artifact oneof, generation zero | `INVALID_ARGUMENT` with the field name |
+| Non-zero disk quota request (Phase 1) | `FAILED_PRECONDITION`; the domain value is valid but Phase 1 cannot enforce it |
+| Non-empty idempotency key (Phase 1) | `UNIMPLEMENTED`; never silently ignored |
+| Missing `SandboxResponse.effective_trust` | rejected; a server must always populate it |
+| Watch requested after a garbage-collected sequence | `OUT_OF_RANGE` with the earliest retained sequence in `WatchOutOfRange` |
+| List `page_size` above 100 | `INVALID_ARGUMENT` with the field name |
 | Unsupported capability (for example GPU in v1) | `FAILED_PRECONDITION` or `UNIMPLEMENTED` — decided with the classifier |
 | Unmapped uid | connection denied before a request is parsed |
 | Another tenant's sandbox | `NOT_FOUND` (chosen in Unit 4; rationale recorded there) |
@@ -100,3 +110,9 @@ list endpoint.
 - Multiple daemons or a control plane: peer credentials stop being sufficient
   for cross-node identity.
 - More than one tenant per uid: the uid map is no longer a tenant boundary.
+
+## 5. Wire contract
+
+The complete Protobuf schema, field numbers, conversion rules, framing limits,
+and PATH behavior are recorded in `proto-contract.md`. That document is the
+binding contract for the generated `isolane.v1` service.
